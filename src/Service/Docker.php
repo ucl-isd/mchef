@@ -171,8 +171,8 @@ class Docker extends AbstractService {
         $this->exec('docker start '.$containerName);
     }
 
-    public function execute(string $containerName, string $cmd, ?string $options = null): string {
-        return $this->exec('docker exec '.($options ? $options.' ' : '').$containerName.' '.$cmd);
+    public function execute(string $containerName, string $cmd, ?string $options = null, ?string $errorMsg = null, ?bool $silent = false): string {
+        return $this->exec('docker exec '.($options ? $options.' ' : '').$containerName.' '.$cmd, $errorMsg, $silent);
     }
 
     public function checkContainerRunning(string $containerName) {
@@ -561,6 +561,24 @@ class Docker extends AbstractService {
             escapeshellarg($destinationPath)
         );
         $this->exec($cmd, "Failed to copy file to container");
+    }
+
+    /**
+     * Copy a file from a Docker container to the host
+     * 
+     * @param string $container Container name
+     * @param string $sourcePath Source file path inside container
+     * @param string $destinationPath Destination path on host (including filename)
+     * @throws Exception If copy fails
+     */
+    public function copyFileFromContainer(string $container, string $sourcePath, string $destinationPath): void {
+        $cmd = sprintf(
+            'docker cp %s:%s %s',
+            escapeshellarg($container),
+            escapeshellarg($sourcePath),
+            escapeshellarg($destinationPath)
+        );
+        $this->exec($cmd, "Failed to copy file from container");
     }
 
     /**
