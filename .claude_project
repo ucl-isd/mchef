@@ -64,7 +64,7 @@
     "bash": "Execute bash commands in containers",
     "phpunit": "Run PHPUnit tests",
     "behat": "Run Behat tests",
-    "database": "Database management operations: connection info, database clients, drop tables, export to SQLite for Moodle Playground"
+    "database": "Database management operations: connection info, database clients, drop tables, export to SQLite and export files for Moodle Playground"
   },
   "models": {
     "Recipe": "Main configuration model for Moodle environments",
