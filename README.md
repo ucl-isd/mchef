@@ -105,6 +105,19 @@ Notes:
 Search in "/src/Model/Recipe.php" for all the possible ingredients of your recipe.
 Enjoy cooking.
 
+## Database Export for Moodle Playground
+
+The `database` command can export an instance's database to a SQLite file for [Moodle Playground](https://github.com/ateeducacion/moodle-playground):
+
+```sh
+mchef database --export-sqlite=db.sq3 --playground=../moodle-playground [instance]
+```
+
+- `--playground` is a Moodle Playground checkout you trust. Its SQLite driver files are copied into the Moodle container for the export, and core's copies are put back with git afterwards.
+- Reads `pgsql`, `mysql` and `mariadb` instances. The instance must be running, with its code and database at the same version.
+- The file holds the site's data, including password hashes and keys, so it is written readable by you only. Keep it out of git.
+- Put the options before the instance name.
+
 ## Default Admin Credentials
 
 When MChef installs a Moodle site, it creates an admin user with the following default credentials:
