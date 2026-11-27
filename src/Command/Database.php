@@ -6,9 +6,11 @@ use App\Database\DatabaseInterface;
 use App\Database\Mysql;
 use App\Database\Postgres;
 use App\Database\Mariadb;
+use App\Exceptions\CliRuntimeException;
 use App\Helpers\OS;
 use App\Model\Recipe;
 use App\Model\RegistryInstance;
+use App\Service\DatabaseExport;
 use App\StaticVars;
 use App\Traits\ExecTrait;
 use App\Traits\SingletonTrait;
@@ -18,6 +20,9 @@ class Database extends AbstractCommand {
 
     use SingletonTrait;
     use ExecTrait;
+
+    // Service dependencies.
+    private DatabaseExport $databaseExportService;
 
     // Other properties.
     private RegistryInstance $instance;
@@ -111,6 +116,44 @@ class Database extends AbstractCommand {
         $this->cli->info("Container = $dbContainer{$localPortInfo}Database = $dbName User {$this->recipe->dbUser} Password {$this->recipe->dbPassword}");
     }
 
+    private function exportSqlite(string $outFile, ?string $playgroundPath): void {
+        if ($outFile === '') {
+            throw new CliRuntimeException('--export-sqlite needs a file name');
+        }
+        if ($playgroundPath === null || $playgroundPath === '') {
+            throw new CliRuntimeException(
+                '--export-sqlite needs --playground=<path>, a Moodle Playground checkout to take the SQLite driver files from'
+            );
+        }
+        $moodleContainer = $this->mainService->getDockerMoodleContainerName($this->instance->containerPrefix);
+        $outFile = $this->databaseExportService->exportToSqlite($this->recipe, $moodleContainer, $outFile, $playgroundPath);
+        $this->cli->success("Database exported to $outFile");
+    }
+
+    /**
+     * Options after the instance name are not parsed, so an export there would silently do nothing.
+     * Other options are handled before the export, so combining them would skip the export.
+     * --playground belongs to the export.
+     */
+    private function checkExportOptions(Options $options): void {
+        foreach ($options->getArgs() as $arg) {
+            if (str_starts_with($arg, '--export-sqlite') || str_starts_with($arg, '--playground')) {
+                throw new CliRuntimeException("Put $arg before the instance name");
+            }
+        }
+        if ($options->getOpt('export-sqlite') === false) {
+            if ($options->getOpt('playground') !== false) {
+                throw new CliRuntimeException('--playground is only used with --export-sqlite');
+            }
+            return;
+        }
+        foreach (['droptables', 'exec', 'info', 'client'] as $other) {
+            if ($options->getOpt($other)) {
+                throw new CliRuntimeException("--export-sqlite cannot be combined with --$other");
+            }
+        }
+    }
+
     private function resolveDatabase(): DatabaseInterface {
         return match ($this->recipe->dbType) {
             'pgsql' => new Postgres($this->recipe, $this->cli),
@@ -123,6 +166,7 @@ class Database extends AbstractCommand {
     }
 
     public function execute(Options $options): void {
+        $this->checkExportOptions($options);
         $this->setStaticVarsFromOptions($options);
 
         $this->instance = StaticVars::$instance;
@@ -139,6 +183,10 @@ class Database extends AbstractCommand {
         }
         if (!empty($options->getOpt('info'))) {
             $this->info();
+            return;
+        }
+        if ($options->getOpt('export-sqlite') !== false) {
+            $this->exportSqlite($options->getOpt('export-sqlite'), $options->getOpt('playground', null));
             return;
         }
         if (!empty($options->getOpt('client'))) {
@@ -185,6 +233,8 @@ class Database extends AbstractCommand {
         $options->registerOption('exec', 'Exec onto database', 'e', false, self::COMMAND_NAME);
         $options->registerOption('droptables', 'Drop all tables from database', 'd', false, self::COMMAND_NAME);
         $options->registerOption('info', 'Get db connection info', 'i', false, self::COMMAND_NAME);
+        $options->registerOption('export-sqlite', 'Export the database to a SQLite file for Moodle Playground', null, 'FILE', self::COMMAND_NAME);
+        $options->registerOption('playground', 'Moodle Playground checkout to take the SQLite driver files from (with --export-sqlite)', null, 'PATH', self::COMMAND_NAME);
         $options->registerOption('client', 'Specify database client (dbeaver, pgadmin, mysql workbench, psql (cli), mysql (cli))', 'c', false, self::COMMAND_NAME);
     }
 }
