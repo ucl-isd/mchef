@@ -130,27 +130,49 @@ class Database extends AbstractCommand {
         $this->cli->success("Database exported to $outFile");
     }
 
+    private function exportFiles(string $outFile, ?string $filesFrom): void {
+        if ($outFile === '') {
+            throw new CliRuntimeException('--export-files needs a file name');
+        }
+        if ($filesFrom === '') {
+            throw new CliRuntimeException('--files-from needs a file name');
+        }
+        $moodleContainer = $this->mainService->getDockerMoodleContainerName($this->instance->containerPrefix);
+        $outFile = $this->databaseExportService->exportFilesToZip($this->recipe, $moodleContainer, $outFile, $filesFrom);
+        $this->cli->success("Files exported to $outFile");
+    }
+
     /**
      * Options after the instance name are not parsed, so an export there would silently do nothing.
-     * Other options are handled before the export, so combining them would skip the export.
-     * --playground belongs to the export.
+     * Other options are handled before the exports, so combining them would skip the export.
+     * --playground and --files-from belong to one export each.
      */
     private function checkExportOptions(Options $options): void {
         foreach ($options->getArgs() as $arg) {
-            if (str_starts_with($arg, '--export-sqlite') || str_starts_with($arg, '--playground')) {
-                throw new CliRuntimeException("Put $arg before the instance name");
+            foreach (['--export-sqlite', '--playground', '--export-files', '--files-from'] as $option) {
+                if (str_starts_with($arg, $option)) {
+                    throw new CliRuntimeException("Put $arg before the instance name");
+                }
             }
         }
-        if ($options->getOpt('export-sqlite') === false) {
-            if ($options->getOpt('playground') !== false) {
-                throw new CliRuntimeException('--playground is only used with --export-sqlite');
-            }
-            return;
+        if ($options->getOpt('export-sqlite') === false && $options->getOpt('playground') !== false) {
+            throw new CliRuntimeException('--playground is only used with --export-sqlite');
         }
-        foreach (['droptables', 'exec', 'info', 'client'] as $other) {
-            if ($options->getOpt($other)) {
-                throw new CliRuntimeException("--export-sqlite cannot be combined with --$other");
+        if ($options->getOpt('export-files') === false && $options->getOpt('files-from') !== false) {
+            throw new CliRuntimeException('--files-from is only used with --export-files');
+        }
+        foreach (['export-sqlite', 'export-files'] as $export) {
+            if ($options->getOpt($export) === false) {
+                continue;
             }
+            foreach (['droptables', 'exec', 'info', 'client'] as $other) {
+                if ($options->getOpt($other)) {
+                    throw new CliRuntimeException("--$export cannot be combined with --$other");
+                }
+            }
+        }
+        if ($options->getOpt('export-sqlite') !== false && $options->getOpt('export-files') !== false) {
+            throw new CliRuntimeException('--export-sqlite cannot be combined with --export-files');
         }
     }
 
@@ -187,6 +209,10 @@ class Database extends AbstractCommand {
         }
         if ($options->getOpt('export-sqlite') !== false) {
             $this->exportSqlite($options->getOpt('export-sqlite'), $options->getOpt('playground', null));
+            return;
+        }
+        if ($options->getOpt('export-files') !== false) {
+            $this->exportFiles($options->getOpt('export-files'), $options->getOpt('files-from', null));
             return;
         }
         if (!empty($options->getOpt('client'))) {
@@ -235,6 +261,8 @@ class Database extends AbstractCommand {
         $options->registerOption('info', 'Get db connection info', 'i', false, self::COMMAND_NAME);
         $options->registerOption('export-sqlite', 'Export the database to a SQLite file for Moodle Playground', null, 'FILE', self::COMMAND_NAME);
         $options->registerOption('playground', 'Moodle Playground checkout to take the SQLite driver files from (with --export-sqlite)', null, 'PATH', self::COMMAND_NAME);
+        $options->registerOption('export-files', 'Export the files the database uses to a zip for Moodle Playground', null, 'FILE', self::COMMAND_NAME);
+        $options->registerOption('files-from', 'SQLite export to take the list of files from, instead of the site (with --export-files)', null, 'FILE', self::COMMAND_NAME);
         $options->registerOption('client', 'Specify database client (dbeaver, pgadmin, mysql workbench, psql (cli), mysql (cli))', 'c', false, self::COMMAND_NAME);
     }
 }
