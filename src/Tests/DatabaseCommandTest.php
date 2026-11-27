@@ -304,6 +304,111 @@ class DatabaseCommandTest extends MchefTestCase {
         $this->databaseCommand->execute($this->parseOptions(['database', '--export-sqlite=db.sq3', 'test']));
     }
 
+    public function testExportFilesOptionsParse(): void {
+        $options = $this->parseOptions(['database', '--export-files', 'files.zip', '--files-from', 'db.sq3', 'test']);
+
+        $this->assertEquals('files.zip', $options->getOpt('export-files'));
+        $this->assertEquals('db.sq3', $options->getOpt('files-from'));
+        $this->assertEquals(['test'], $options->getArgs());
+    }
+
+    public function testExecuteRunsExportFiles(): void {
+        $exportService = $this->mockExportService();
+        $exportService->expects($this->once())
+            ->method('exportFilesToZip')
+            ->with($this->anything(), 'test-moodle', 'files.zip', null)
+            ->willReturn('/home/test/files.zip');
+        $this->cli->expects($this->once())->method('success')->with('Files exported to /home/test/files.zip');
+
+        $this->databaseCommand->execute($this->parseOptions(['database', '--export-files=files.zip', 'test']));
+    }
+
+    public function testExecuteRunsExportFilesFromSqlite(): void {
+        $exportService = $this->mockExportService();
+        $exportService->expects($this->once())
+            ->method('exportFilesToZip')
+            ->with($this->anything(), 'test-moodle', 'files.zip', 'db.sq3')
+            ->willReturn('/home/test/files.zip');
+
+        $this->databaseCommand->execute(
+            $this->parseOptions(['database', '--export-files=files.zip', '--files-from=db.sq3', 'test'])
+        );
+    }
+
+    public function testExecuteRefusesEmptyExportFilesNames(): void {
+        foreach ([
+            [['--export-files='], '--export-files needs a file name'],
+            [['--export-files=files.zip', '--files-from='], '--files-from needs a file name'],
+        ] as [$args, $message]) {
+            $exportService = $this->mockExportService();
+            $exportService->expects($this->never())->method('exportFilesToZip');
+            try {
+                $this->databaseCommand->execute($this->parseOptions(array_merge(['database'], $args, ['test'])));
+                $this->fail('Should be refused: ' . implode(' ', $args));
+            } catch (CliRuntimeException $e) {
+                $this->assertSame($message, $e->getMessage());
+            }
+        }
+    }
+
+    public function testExecuteRefusesExportFilesOptionsAfterInstanceName(): void {
+        foreach (['--export-files=files.zip', '--files-from=db.sq3'] as $arg) {
+            $exportService = $this->mockExportService();
+            $exportService->expects($this->never())->method('exportFilesToZip');
+            try {
+                $this->databaseCommand->execute($this->parseOptions(['database', 'test', $arg]));
+                $this->fail("$arg after the instance name should be refused");
+            } catch (CliRuntimeException $e) {
+                $this->assertSame("Put $arg before the instance name", $e->getMessage());
+            }
+        }
+    }
+
+    public function testExecuteRefusesFilesFromWithoutExportFiles(): void {
+        $exportService = $this->mockExportService();
+        $exportService->expects($this->never())->method('exportFilesToZip');
+
+        $this->expectException(CliRuntimeException::class);
+        $this->expectExceptionMessage('--files-from is only used with --export-files');
+        $this->databaseCommand->execute($this->parseOptions(['database', '--files-from=db.sq3', 'test']));
+    }
+
+    public function testExecuteRefusesPlaygroundWithExportFiles(): void {
+        $exportService = $this->mockExportService();
+        $exportService->expects($this->never())->method('exportFilesToZip');
+
+        $this->expectException(CliRuntimeException::class);
+        $this->expectExceptionMessage('--playground is only used with --export-sqlite');
+        $this->databaseCommand->execute(
+            $this->parseOptions(['database', '--export-files=files.zip', '--playground=/tmp/playground', 'test'])
+        );
+    }
+
+    public function testExecuteRefusesExportFilesWithOtherOptions(): void {
+        foreach (['-i' => 'info', '-d' => 'droptables', '-e' => 'exec', '-c' => 'client'] as $short => $long) {
+            $exportService = $this->mockExportService();
+            $exportService->expects($this->never())->method('exportFilesToZip');
+            try {
+                $this->databaseCommand->execute($this->parseOptions(['database', $short, '--export-files=files.zip', 'test']));
+                $this->fail("Export with $short should be refused");
+            } catch (CliRuntimeException $e) {
+                $this->assertSame("--export-files cannot be combined with --$long", $e->getMessage());
+            }
+        }
+    }
+
+    public function testExecuteRefusesBothExports(): void {
+        $exportService = $this->mockExportService();
+        $exportService->expects($this->never())->method('exportToSqlite');
+        $exportService->expects($this->never())->method('exportFilesToZip');
+
+        $this->expectException(CliRuntimeException::class);
+        $this->expectExceptionMessage('--export-sqlite cannot be combined with --export-files');
+        $this->databaseCommand->execute($this->parseOptions(
+            ['database', '--export-sqlite=db.sq3', '--playground=/tmp/playground', '--export-files=files.zip', 'test']
+        ));
+    }
+
     // Integration tests removed due to singleton mocking complexity
     // Core functionality is thoroughly tested by unit tests above
     // and the DatabaseConnectionStringsTest class
