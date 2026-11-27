@@ -21,6 +21,9 @@ class DatabaseExport extends AbstractService {
 
     const PLAYGROUND_PATCH_DIR = 'patches/shared';
 
+    // Moodle Playground refuses to download a file bigger than this, in bytes (src/blueprint/resources.js in its repo).
+    const PLAYGROUND_MAX_DOWNLOAD = 52428800;
+
     final public static function instance(bool $reset = false): DatabaseExport {
         return self::setup_singleton($reset);
     }
@@ -107,6 +110,73 @@ class DatabaseExport extends AbstractService {
     }
 
     /**
+     * Export the files the instance's database uses to a zip that Moodle Playground can unzip into its filedir.
+     *
+     * @param Recipe $recipe
+     * @param string $moodleContainer
+     * @param string $outFile Zip file to write on the host
+     * @param string|null $filesFrom SQLite export whose mdl_files table lists the files, instead of the site's database
+     * @return string Absolute path of the zip file
+     */
+    public function exportFilesToZip(Recipe $recipe, string $moodleContainer, string $outFile, ?string $filesFrom = null): string {
+        $outFile = $this->getOutFilePath($outFile);
+        if ($filesFrom !== null) {
+            $filesFrom = $this->getFilesFromPath($filesFrom);
+        }
+        $this->ensureContainerRunning($moodleContainer);
+
+        // Docker::execute() puts the container name into the command as given, so it is quoted here.
+        $container = escapeshellarg($moodleContainer);
+        $moodlePath = $this->moodleService->getDockerMoodlePath($recipe);
+
+        $remoteDir = $this->dockerService->execute(
+            $container,
+            'mktemp -d /tmp/mchef-export-files.XXXXXX',
+            null,
+            'Failed to create export directory in container'
+        );
+        $remoteScript = $remoteDir . '/export_files_mchef.php';
+        $remoteOut = $remoteDir . '/files.zip';
+
+        $localScript = null;
+        try {
+            $arguments = [$moodlePath, $remoteOut];
+            if ($filesFrom !== null) {
+                $remoteFilesFrom = $remoteDir . '/files-from.sq3';
+                $this->dockerService->copyFileToContainer($filesFrom, $moodleContainer, $remoteFilesFrom);
+                $arguments[] = $remoteFilesFrom;
+            }
+            $localScript = $this->getLocalScript('export_files_mchef.php');
+            $this->dockerService->copyFileToContainer($localScript, $moodleContainer, $remoteScript);
+
+            $this->cli->notice('Exporting files to a zip...');
+            $this->dockerService->executePhpScriptPassthru($moodleContainer, $remoteScript, $arguments);
+            $this->dockerService->copyFileFromContainer($moodleContainer, $remoteOut, $outFile);
+        } finally {
+            $this->cleanUp(fn() => $this->dockerService->execute($container, 'rm -rf ' . escapeshellarg($remoteDir)),
+                "Remove $remoteDir in the container.");
+            if ($localScript !== null) {
+                unlink($localScript);
+            }
+        }
+
+        if (!is_file($outFile)) {
+            throw new CliRuntimeException("Export did not produce a zip file at: $outFile");
+        }
+        // The zip holds the files users uploaded to the site.
+        if (!chmod($outFile, 0600)) {
+            $this->cli->warning("Could not make $outFile readable by you only. It holds the files users uploaded to the site.");
+        }
+        $size = filesize($outFile);
+        if ($size > self::PLAYGROUND_MAX_DOWNLOAD) {
+            $this->cli->warning("$outFile is $size bytes. Moodle Playground does not download a file over " .
+                self::PLAYGROUND_MAX_DOWNLOAD . ' bytes, so it cannot load this zip as it is.');
+        }
+
+        return $outFile;
+    }
+
+    /**
      * Stop when the Moodle container is not running.
      *
      * @param string $moodleContainer
@@ -120,6 +190,21 @@ class DatabaseExport extends AbstractService {
         if (!$running) {
             throw new CliRuntimeException("Cannot export: container $moodleContainer is not running. Start the instance first.");
         }
+    }
+
+    /**
+     * Check the SQLite file given with --files-from and give its absolute path, so docker cp cannot read it as a
+     * container path.
+     *
+     * @param string $filesFrom
+     * @return string
+     */
+    private function getFilesFromPath(string $filesFrom): string {
+        $path = realpath($filesFrom);
+        if ($path === false || !is_file($path)) {
+            throw new CliRuntimeException("SQLite file to take the file list from does not exist: $filesFrom");
+        }
+        return $path;
     }
 
     /**

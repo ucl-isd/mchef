@@ -26,6 +26,8 @@ final class DatabaseExportTest extends MchefTestCase {
     private ?string $failOn = null;
     // Whether copying the export out writes it.
     private bool $copyWritesFile = true;
+    // Size of the file copied out, when it matters.
+    private ?int $copiedBytes = null;
     private bool $containerRunning = true;
     // Container names passed to checkContainerRunning(), and the silent flag of each execute() call.
     private array $runningChecks = [];
@@ -53,12 +55,12 @@ final class DatabaseExportTest extends MchefTestCase {
             function(string $container, string $cmd, ?string $options = null, ?string $errorMsg = null, ?bool $silent = false) {
                 $this->silentFlags[$cmd] = $silent;
                 $this->record("exec $container $cmd", $errorMsg);
-                return str_starts_with($cmd, 'mktemp -d') ? '/tmp/mchef-export-sqlite.abc' : '';
+                return str_starts_with($cmd, 'mktemp -d ') ? str_replace('XXXXXX', 'abc', substr($cmd, 10)) : '';
             }
         );
         $this->dockerService->method('copyFileToContainer')->willReturnCallback(
             function(string $source, string $container, string $destination) {
-                if (str_ends_with($destination, '/export_sqlite_mchef.php')) {
+                if (str_ends_with($destination, '_mchef.php')) {
                     $this->scriptCopies[$source] = file_get_contents($source);
                 }
                 $this->record("copy-in $source $container:$destination");
@@ -69,6 +71,11 @@ final class DatabaseExportTest extends MchefTestCase {
                 $this->record("copy-out $container:$source $destination");
                 if ($this->copyWritesFile) {
                     file_put_contents($destination, 'SQLite format 3');
+                    if ($this->copiedBytes !== null) {
+                        $handle = fopen($destination, 'r+');
+                        ftruncate($handle, $this->copiedBytes);
+                        fclose($handle);
+                    }
                 }
             }
         );
@@ -427,6 +434,197 @@ final class DatabaseExportTest extends MchefTestCase {
         $this->expectExceptionMessage('Folder for the export file does not exist');
         try {
             $this->export();
+        } finally {
+            $this->assertEmpty($this->calls);
+        }
+    }
+
+    private function exportFiles(?string $filesFrom = null): string {
+        return $this->exportService->exportFilesToZip($this->createTestRecipe(), 'test-moodle', $this->testDir . '/files.zip', $filesFrom);
+    }
+
+    private function writeFilesFrom(): string {
+        $path = $this->testDir . '/db.sq3';
+        file_put_contents($path, 'SQLite format 3');
+        return $path;
+    }
+
+    public function testExportFilesRunsStepsInOrder(): void {
+        $result = $this->exportFiles();
+
+        $this->assertSame([
+            "exec 'test-moodle' mktemp -d /tmp/mchef-export-files.XXXXXX",
+            'copy-in SCRIPT test-moodle:/tmp/mchef-export-files.abc/export_files_mchef.php',
+            'run-php test-moodle /tmp/mchef-export-files.abc/export_files_mchef.php /var/www/html/moodle ' .
+                '/tmp/mchef-export-files.abc/files.zip',
+            "copy-out test-moodle:/tmp/mchef-export-files.abc/files.zip {$this->testDir}/files.zip",
+            "exec 'test-moodle' rm -rf '/tmp/mchef-export-files.abc'",
+        ], preg_replace('~^copy-in \S+/mchef_export_files_\S+ ~', 'copy-in SCRIPT ', $this->calls));
+        $this->assertSame($this->testDir . '/files.zip', $result);
+        $this->assertSame(['test-moodle'], $this->runningChecks);
+    }
+
+    public function testExportFilesCopiesFilesFromSqlite(): void {
+        $filesFrom = $this->writeFilesFrom();
+
+        $this->exportFiles($filesFrom);
+
+        $this->assertSame("copy-in $filesFrom test-moodle:/tmp/mchef-export-files.abc/files-from.sq3", $this->calls[1]);
+        $this->assertContains('run-php test-moodle /tmp/mchef-export-files.abc/export_files_mchef.php /var/www/html/moodle ' .
+            '/tmp/mchef-export-files.abc/files.zip /tmp/mchef-export-files.abc/files-from.sq3', $this->calls);
+    }
+
+    public function testExportFilesRelativeFilesFromBecomesAbsolute(): void {
+        $this->writeFilesFrom();
+        $cwd = getcwd();
+        chdir($this->testDir);
+        try {
+            $this->exportFiles('db.sq3');
+        } finally {
+            chdir($cwd);
+        }
+        $this->assertSame("copy-in {$this->testDir}/db.sq3 test-moodle:/tmp/mchef-export-files.abc/files-from.sq3", $this->calls[1]);
+    }
+
+    public function testExportFilesScriptIsCopiedFromTemporaryFile(): void {
+        $this->exportFiles();
+
+        $this->assertCount(1, $this->scriptCopies);
+        $source = array_key_first($this->scriptCopies);
+        $this->assertStringStartsWith(sys_get_temp_dir() . '/mchef_export_files_', $source);
+        $this->assertSame(file_get_contents(__DIR__ . '/../../scripts/export_files_mchef.php'), $this->scriptCopies[$source]);
+        $this->assertFileDoesNotExist($source);
+    }
+
+    public function testExportFilesCleansUpWhenExportFails(): void {
+        $this->failOn = 'run-php ';
+
+        try {
+            $this->exportFiles($this->writeFilesFrom());
+            $this->fail('Export should have failed');
+        } catch (ExecFailed $e) {
+            $this->assertSame('Failed to execute PHP script', $e->getMessage());
+        }
+        $this->assertSame("exec 'test-moodle' rm -rf '/tmp/mchef-export-files.abc'", end($this->calls));
+        $this->assertFileDoesNotExist(array_key_first($this->scriptCopies));
+        $this->assertFileDoesNotExist($this->testDir . '/files.zip');
+    }
+
+    public function testExportFilesCleansUpWhenFilesFromCopyFails(): void {
+        $this->failOn = 'files-from.sq3';
+
+        try {
+            $this->exportFiles($this->writeFilesFrom());
+            $this->fail('Export should have failed');
+        } catch (ExecFailed $e) {
+            $this->assertSame('Exec failed', $e->getMessage());
+        }
+        $this->assertSame("exec 'test-moodle' rm -rf '/tmp/mchef-export-files.abc'", end($this->calls));
+    }
+
+    public function testExportFilesFailedTempFolderRemovalKeepsExportError(): void {
+        // Fail the script, then the removal of the temp folder as well.
+        $this->cli->expects($this->once())->method('warning')
+            ->with($this->stringContains('Remove /tmp/mchef-export-files.abc in the container.'));
+        $this->dockerService = $this->createMock(Docker::class);
+        $this->dockerService->method('checkContainerRunning')->willReturn(true);
+        $this->dockerService->method('execute')->willReturnCallback(
+            function(string $container, string $cmd) {
+                if (str_starts_with($cmd, 'rm -rf ')) {
+                    throw new ExecFailed('Exec failed', 0, $cmd);
+                }
+                return str_starts_with($cmd, 'mktemp -d') ? '/tmp/mchef-export-files.abc' : '';
+            }
+        );
+        $this->dockerService->method('executePhpScriptPassthru')->willThrowException(
+            new ExecFailed('Failed to execute PHP script', 0, 'php')
+        );
+        $this->applyMockedServices(['dockerService' => $this->dockerService], $this->exportService);
+
+        $this->expectException(ExecFailed::class);
+        $this->expectExceptionMessage('Failed to execute PHP script');
+        $this->exportFiles();
+    }
+
+    public function testExportFilesFailedTempFolderRemovalOnlyWarns(): void {
+        $this->failOn = ' rm -rf ';
+        $this->cli->expects($this->once())->method('warning')
+            ->with($this->stringStartsWith('Exec failed. Remove /tmp/mchef-export-files.abc in the container.'));
+
+        $this->assertSame($this->testDir . '/files.zip', $this->exportFiles());
+    }
+
+    public function testExportFilesZipIsPrivate(): void {
+        $this->exportFiles();
+
+        clearstatcache();
+        $this->assertSame(0600, fileperms($this->testDir . '/files.zip') & 0777);
+    }
+
+    public function testExportFilesWarnsOverPlaygroundDownloadLimit(): void {
+        $this->copiedBytes = DatabaseExport::PLAYGROUND_MAX_DOWNLOAD + 1;
+        $this->cli->expects($this->once())->method('warning')->with($this->stringContains(
+            'is 52428801 bytes. Moodle Playground does not download a file over 52428800 bytes'
+        ));
+
+        $this->exportFiles();
+    }
+
+    public function testExportFilesNoWarningAtPlaygroundDownloadLimit(): void {
+        $this->copiedBytes = DatabaseExport::PLAYGROUND_MAX_DOWNLOAD;
+        $this->cli->expects($this->never())->method('warning');
+
+        $this->exportFiles();
+    }
+
+    public function testExportFilesRefusesWhenCopyGivesNoFile(): void {
+        $this->copyWritesFile = false;
+
+        $this->expectException(CliRuntimeException::class);
+        $this->expectExceptionMessage('Export did not produce a zip file');
+        $this->exportFiles();
+    }
+
+    public function testExportFilesRefusesMissingFilesFrom(): void {
+        $this->expectException(CliRuntimeException::class);
+        $this->expectExceptionMessage('SQLite file to take the file list from does not exist: ' . $this->testDir . '/none.sq3');
+        try {
+            $this->exportFiles($this->testDir . '/none.sq3');
+        } finally {
+            $this->assertEmpty($this->calls);
+        }
+    }
+
+    public function testExportFilesRefusesFolderAsFilesFrom(): void {
+        $this->expectException(CliRuntimeException::class);
+        $this->expectExceptionMessage('SQLite file to take the file list from does not exist: ' . $this->testDir);
+        try {
+            $this->exportFiles($this->testDir);
+        } finally {
+            $this->assertEmpty($this->calls);
+        }
+    }
+
+    public function testExportFilesRefusesExistingZip(): void {
+        file_put_contents($this->testDir . '/files.zip', 'old');
+
+        $this->expectException(CliRuntimeException::class);
+        $this->expectExceptionMessage('Export file already exists: ' . $this->testDir . '/files.zip');
+        try {
+            $this->exportFiles();
+        } finally {
+            $this->assertEmpty($this->calls);
+            $this->assertSame('old', file_get_contents($this->testDir . '/files.zip'));
+        }
+    }
+
+    public function testExportFilesRefusesWhenContainerIsNotRunning(): void {
+        $this->containerRunning = false;
+
+        $this->expectException(CliRuntimeException::class);
+        $this->expectExceptionMessage('container test-moodle is not running');
+        try {
+            $this->exportFiles();
         } finally {
             $this->assertEmpty($this->calls);
         }
