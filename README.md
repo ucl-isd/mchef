@@ -119,6 +119,18 @@ mchef database --export-sqlite=db.sq3 --playground=../moodle-playground [instanc
 - The exported SQLite file holds the site's data, including password hashes and keys.
 - Put the options before the instance name.
 
+The files the database uses (uploads, images, submissions) can be exported to a zip that Moodle Playground can unzip into its `moodledata/filedir`:
+
+```sh
+mchef database --export-files=files.zip [--files-from=db.sq3] [instance]
+```
+
+- Each file is added as `aa/bb/<contenthash>`, its path under `filedir`.
+- `--files-from` replaces the site with a SQLite export as the source of the file list. Files whose rows were removed from that export are left out.
+- Stops if a listed file is not on disk, or if there are more than 65,534 files (the most Moodle Playground reads from one zip). Warns if the zip is over 50 MB, the most Moodle Playground downloads.
+- The exported zip holds the files users uploaded to the site.
+- To load it, unzip it into `/persist/moodledata/filedir` before restoring the database.
+
 ## Default Admin Credentials
 
 When MChef installs a Moodle site, it creates an admin user with the following default credentials:
